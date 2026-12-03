@@ -5,6 +5,8 @@ name: Release
 # learns a new version exists.
 on:
   push:
+    branches:
+      - release/windows-2.0.1-artifacts
     tags:
       - "v*"
   workflow_dispatch:
@@ -84,7 +86,25 @@ jobs:
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Build signed installer for manual publishing
+        if: github.ref == 'refs/heads/release/windows-2.0.1-artifacts'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm tauri build
+
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/release/windows-2.0.1-artifacts'
+        with:
+          name: rustleboost-2.0.1-windows-x64
+          path: |
+            src-tauri/target/release/bundle/nsis/RustleBoost_2.0.1_x64-setup.exe
+            src-tauri/target/release/bundle/nsis/RustleBoost_2.0.1_x64-setup.exe.sig
+          if-no-files-found: error
+          compression-level: 0
+
       - uses: tauri-apps/tauri-action@v0
+        if: github.ref != 'refs/heads/release/windows-2.0.1-artifacts'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
