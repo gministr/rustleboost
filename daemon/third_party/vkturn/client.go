@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,6 +34,8 @@ type Config struct {
 	// VKHashes — хеши звонков VK через запятую. Один хеш даёт ограниченное
 	// число аллокаций, поэтому на большое число воркеров нужно несколько.
 	VKHashes string
+	// OwnedTURN supplies credentials for a TURN server operated by RustleBoost.
+	OwnedTURN *OwnedTURNConfig
 	// Password — пароль подключения. WRAP-ключ выводится из него через HKDF и
 	// нигде не хранится в готовом виде.
 	Password string
@@ -58,6 +61,24 @@ type Config struct {
 	CredentialsDir string
 	// DispatchChunk — пакетов подряд на один воркер. Ноль — по умолчанию.
 	DispatchChunk int
+}
+
+type OwnedTURNConfig struct {
+	Address  string `json:"address"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+func (c OwnedTURNConfig) validate() error {
+	host, rawPort, err := net.SplitHostPort(c.Address)
+	port, portErr := strconv.Atoi(rawPort)
+	if err != nil || portErr != nil || host == "" || port < 1 || port > 65535 {
+		return errors.New("vkturn: неверный адрес собственного TURN")
+	}
+	if c.Username == "" || c.Password == "" {
+		return errors.New("vkturn: не заданы данные доступа к собственному TURN")
+	}
+	return nil
 }
 
 const (
@@ -88,6 +109,7 @@ type client struct {
 
 	configMu   sync.Mutex
 	wgConfig   string
+	configErr  error
 	configCond chan struct{}
 }
 
@@ -116,7 +138,11 @@ func Start(cfg Config) (int, error) {
 	}
 
 	hashes := ParseHashes(cfg.VKHashes)
-	if len(hashes) == 0 {
+	if cfg.OwnedTURN != nil {
+		if err := cfg.OwnedTURN.validate(); err != nil {
+			return 0, err
+		}
+	} else if len(hashes) == 0 {
 		return 0, errors.New("vkturn: не задан ни один хеш звонка VK")
 	}
 
@@ -183,11 +209,15 @@ func Start(cfg Config) (int, error) {
 
 	workers := normalizeWorkerCount(cfg.Workers)
 	params := &TurnParams{
-		Host:     cfg.TurnHost,
-		Port:     cfg.TurnPort,
-		Hashes:   hashes,
-		WrapKey:  wrapKey,
-		ObfsMode: cfg.ObfsMode,
+		Host:      cfg.TurnHost,
+		Port:      cfg.TurnPort,
+		Hashes:    hashes,
+		WrapKey:   wrapKey,
+		ObfsMode:  cfg.ObfsMode,
+		OwnedTURN: cfg.OwnedTURN,
+	}
+	if params.OwnedTURN != nil {
+		params.Host, params.Port = "", ""
 	}
 
 	log.Printf("[КЛИЕНТ] Воркеров: %d | Хешей: %d | Пир: %s | Порт: %s",
@@ -302,38 +332,39 @@ func Statistics() (bytesUp, bytesDown int64, active int32) {
 // поэтому сразу после Start конфигурации ещё нет. Пустая строка означает, что
 // за отведённый срок сервер не ответил.
 func WireGuardConfig(timeout time.Duration) string {
+	config, _ := waitWireGuardConfig(timeout)
+	return config
+}
+
+func waitWireGuardConfig(timeout time.Duration) (string, error) {
 	stateMu.Lock()
 	c := current
 	stateMu.Unlock()
 	if c == nil {
-		return ""
+		return "", errConfigWorkersStopped
 	}
+	return c.waitConfig(timeout)
+}
 
-	c.configMu.Lock()
-	config := c.wgConfig
-	wait := c.configCond
-	c.configMu.Unlock()
+var errConfigWorkersStopped = errors.New("vkturn: воркеры завершились без конфигурации")
 
-	if config != "" {
-		return config
-	}
-
-	// Завершение воркеров — третий выход наравне с ответом и сроком. Без него
-	// провал получения кредов (капча, отказ VK) оборачивался полным сроком
-	// ожидания впустую: воркеров уже нет, конфигурации не будет, а телефон
-	// все эти сорок пять секунд сидит без сети, потому что система уже
-	// завернула трафик в неподнятый туннель. На устройстве так и было: воркеры
-	// завершились сразу после отказа в кредах, а ожидание длилось до конца.
+func (c *client) waitConfig(timeout time.Duration) (string, error) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	waitErr := errConfigWorkersStopped
 	select {
-	case <-wait:
+	case <-c.configCond:
 	case <-c.done:
-	case <-time.After(timeout):
-		return ""
+	case <-timer.C:
+		waitErr = fmt.Errorf("vkturn: сервер не прислал конфигурацию за %s", timeout)
 	}
 
 	c.configMu.Lock()
 	defer c.configMu.Unlock()
-	return c.wgConfig
+	if c.wgConfig != "" || c.configErr != nil {
+		return c.wgConfig, c.configErr
+	}
+	return "", waitErr
 }
 
 // run повторяет последовательность запуска из оригинального main().
@@ -366,7 +397,7 @@ func (c *client) run(
 			if !ok || raw == "" {
 				return
 			}
-			c.storeConfig(withDefaultMTU(raw))
+			c.storeConfigResult(withDefaultMTU(raw), nil)
 		case <-ctx.Done():
 		}
 	}()
@@ -413,9 +444,10 @@ func (c *client) run(
 		go func(groupID, startHash int, first bool, cc chan<- string, ids []int,
 			waitC, waitS <-chan struct{}, sigC, sigS chan<- struct{}) {
 			defer wg.Done()
+			failConfig := func(err error) { c.storeConfigResult("", err) }
 			WorkerGroup(ctx, groupID, startHash, params, peer, disp, c.listenPort,
 				first, cc, ids, &pauseFlag, cfg.DeviceID, cfg.Password, c.stats,
-				waitC, sigC, waitS, sigS)
+				waitC, sigC, waitS, sigS, failConfig)
 		}(g+1, g, isFirst, configChan, ids, waitCreds, waitSpawn, signalCreds, signalSpawn)
 	}
 
@@ -425,13 +457,14 @@ func (c *client) run(
 	log.Println("[КЛИЕНТ] Все воркеры завершены")
 }
 
-func (c *client) storeConfig(config string) {
+func (c *client) storeConfigResult(config string, err error) {
 	c.configMu.Lock()
 	defer c.configMu.Unlock()
-	if c.wgConfig != "" {
+	if c.wgConfig != "" || c.configErr != nil {
 		return
 	}
 	c.wgConfig = config
+	c.configErr = err
 	close(c.configCond)
 }
 

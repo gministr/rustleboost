@@ -3,14 +3,14 @@ package subscription
 import "testing"
 
 func TestParseWdttLink(t *testing.T) {
-	s, err := parseWdtt("wdtt://secret@151.243.208.197:56000?hashes=h1,h2&workers=16&obfs=video#Финляндия")
+	s, err := parseWdtt("wdtt://secret@151.243.208.197:56000?hashes=h1,h2&workers=16&obfs=video&rbturn=profile%2Btest#Финляндия")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if s.Engine != EngineWdtt || s.Address != "151.243.208.197" || s.Port != 56000 {
 		t.Fatalf("неверный сервер: %+v", s)
 	}
-	if s.Params["password"] != "secret" || s.Params["hashes"] != "h1,h2" || s.Params["obfs"] != "video" {
+	if s.Params["password"] != "secret" || s.Params["hashes"] != "h1,h2" || s.Params["obfs"] != "video" || s.Params["rbturn"] != "profile+test" {
 		t.Fatalf("параметры: %+v", s.Params)
 	}
 	if s.Name != "Финляндия" {

@@ -13,13 +13,13 @@ package vkturn
 import (
 	"context"
 	"crypto/ecdh"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
 	"net/netip"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -32,6 +32,7 @@ import (
 
 // SRTPConfig — параметры туннеля SRTP.
 type SRTPConfig struct {
+	OwnedTURN *OwnedTURNConfig
 	// Peer — адрес:порт сервера SRTP на узле.
 	Peer string
 	// VKHashes — хеши звонков VK через запятую, те же, что у WDTT.
@@ -77,11 +78,14 @@ func StartSRTPTunnel(cfg SRTPConfig, options TunnelOptions) error {
 	if err != nil {
 		return fmt.Errorf("vkturn: ключ устройства: %w", err)
 	}
-	var links []string
-	for _, h := range strings.Split(cfg.VKHashes, ",") {
-		if h = strings.TrimSpace(h); h != "" {
-			links = append(links, "https://vk.ru/call/join/"+h)
+	links := ParseHashes(cfg.VKHashes)
+	var own *proxy.TURNCreds
+	if cfg.OwnedTURN != nil {
+		if err := cfg.OwnedTURN.validate(); err != nil {
+			return err
 		}
+		own = &proxy.TURNCreds{Address: cfg.OwnedTURN.Address, Addresses: []string{cfg.OwnedTURN.Address}, Username: cfg.OwnedTURN.Username, Password: cfg.OwnedTURN.Password}
+		links = []string{""}
 	}
 	if len(links) == 0 || cfg.Peer == "" {
 		return errors.New("vkturn: нет звонков VK или адреса узла")
@@ -90,22 +94,27 @@ func StartSRTPTunnel(cfg SRTPConfig, options TunnelOptions) error {
 	if conns <= 0 {
 		conns = 30
 	}
+	if own != nil {
+		conns = min(conns, 9)
+	}
 
 	startedAt := time.Now()
+	deadline := startedAt.Add(options.ConfigTimeout)
 	proxy.SetVKCookieAuth(false, "", nil)
-	var cache string
-	if cfg.CredentialsDir != "" {
-		cache = filepath.Join(cfg.CredentialsDir, "srtp-creds-pool.json")
-	}
-	newProxy := func(relays []string) *proxy.Proxy {
+	newProxy := func(link, cache string, relays []string) *proxy.Proxy {
+		if own != nil {
+			cache, relays = "", nil
+		}
 		p := proxy.NewProxy(proxy.Config{
-			PeerAddr:      cfg.Peer,
-			VKLink:        strings.Join(links, "\n"),
-			UseDTLS:       true,
-			UseUDP:        cfg.UDP,
-			UseSrtp:       true,
-			NumConns:      conns,
-			CredCachePath: cache,
+			OwnedTURN:          own,
+			PeerAddr:           cfg.Peer,
+			VKLink:             vkCallJoinBase + link,
+			UseDTLS:            true,
+			UseUDP:             cfg.UDP || own != nil,
+			UseSrtp:            true,
+			NumConns:           conns,
+			CredCachePath:      cache,
+			ReturnCaptchaError: true,
 			// Запас учёток втрое больше авторского (12 мест на 10 соединений):
 			// при быстрой смене сервера места заняты учётками, которые релей ещё
 			// держит после прошлых подключений, и свежую учётку брать некуда.
@@ -127,10 +136,10 @@ func StartSRTPTunnel(cfg SRTPConfig, options TunnelOptions) error {
 
 	relayMemory := srtpRelayMemory{dir: cfg.CredentialsDir}
 	remembered := relayMemory.load(cfg.Peer, time.Now())
-	p := newProxy(remembered)
+	var p *proxy.Proxy
 	started := false
 	defer func() {
-		if !started {
+		if !started && p != nil {
 			p.StopWithTimeout(2 * time.Second)
 		}
 	}()
@@ -152,34 +161,82 @@ func StartSRTPTunnel(cfg SRTPConfig, options TunnelOptions) error {
 		}
 	}
 
-	// Связность у релеев ВК не общая: случается, что выданные звонком релеи не
-	// достают до конкретного узла, а другие достают. Рукопожатие через такой релей
-	// просто молчит, и понять это можно только по сроку. Поэтому на первую попытку
-	// отводится половина времени, а вторая идёт через другие релеи: запомненный
-	// путь не сработал — через те, что дал ВК, путь ВК не сработал — через запасные.
-	err = wait(p, options.ConfigTimeout/2)
-	if err != nil && !errors.Is(err, errAborted) {
+	var callErr *proxy.CallUnavailableError
+	var captchaErr *proxy.CaptchaRequiredError
+	tryLink := func(link, cache string, relays []string) error {
+		if abortCtx.Err() != nil {
+			return errAborted
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return context.DeadlineExceeded
+		}
+		p = newProxy(link, cache, relays)
+		if own != nil {
+			return wait(p, remaining)
+		}
+		err := wait(p, remaining/2)
+		if err == nil || errors.Is(err, errAborted) || errors.As(err, &callErr) || errors.As(err, &captchaErr) {
+			return err
+		}
+		// Если путь до узла не поднялся, сначала меняем релей для того же звонка.
 		failed := p.TURNServerIP()
 		p.StopWithTimeout(300 * time.Millisecond)
+		if abortCtx.Err() != nil {
+			return errAborted
+		}
+		remaining = time.Until(deadline)
+		if remaining <= 0 {
+			return err
+		}
 		var next []string
-		if remembered == nil {
+		if relays == nil {
 			next = proxy.RelaysOutside(failed)
 		}
 		log.Printf("[SRTP] через релей %q узел %s не ответил, пробую другие (%d)", failed, cfg.Peer, len(next))
-		p = newProxy(next)
-		err = wait(p, options.ConfigTimeout-time.Since(startedAt))
+		p = newProxy(link, cache, next)
+		err = wait(p, remaining)
 		if err == nil {
 			relayMemory.save(cfg.Peer, next, time.Now())
 		}
+		return err
 	}
-	if errors.Is(err, errAborted) {
+
+	// Прежняя версия выбирала последнюю ссылку. Сохраняем её первой попыткой,
+	// чтобы использовать имеющийся кэш. Данные резервных ссылок храним отдельно.
+	last := len(links) - 1
+	guestBackup := false
+	for i := last; i >= 0; i-- {
+		var cache string
+		if cfg.CredentialsDir != "" {
+			name := "srtp-creds-pool.json"
+			if i != last {
+				hash := sha256.Sum256([]byte(links[i]))
+				name = fmt.Sprintf("srtp-creds-pool-%x.json", hash[:8])
+			}
+			cache = filepath.Join(cfg.CredentialsDir, name)
+		}
+		err = tryLink(links[i], cache, remembered)
+		if !errors.As(err, &callErr) || i == 0 || !tryAnotherVKCall(callErr.Code, &guestBackup) {
+			break
+		}
+		p.StopWithTimeout(300 * time.Millisecond)
+		p = nil
+		remembered = nil
+		log.Printf("[SRTP] VK отклонил ссылку (код %d), пробую следующую из каталога", callErr.Code)
+	}
+	switch {
+	case errors.Is(err, errAborted):
 		return errors.New("vkturn: запуск прерван")
-	}
-	if err != nil {
+	case errors.As(err, &callErr):
+		return vkCallStartupError(callErr.Code)
+	case errors.As(err, &captchaErr):
+		return errors.New("vkturn: VK запросил проверку при получении данных TURN для SRTP")
+	case err != nil:
 		return fmt.Errorf("vkturn: транспорт SRTP: %w", err)
 	}
 	log.Printf("[SRTP] транспорт поднят через %d мс, соединений %d, %s до релея",
-		time.Since(startedAt).Milliseconds(), conns, map[bool]string{true: "UDP", false: "TCP"}[cfg.UDP])
+		time.Since(startedAt).Milliseconds(), conns, map[bool]string{true: "UDP", false: "TCP"}[cfg.UDP || own != nil])
 
 	var dns []netip.Addr
 	for _, s := range options.DNSServers {
@@ -200,6 +257,7 @@ func StartSRTPTunnel(cfg SRTPConfig, options TunnelOptions) error {
 		Keepalive:     25,
 	}
 	wg.SetMaxConnections(options.MaxConnections)
+	wg.SetSocksListenAddr(options.SocksAddr)
 	var t *wg.Tunnel
 	if options.Native() {
 		// Адрес пира транспорту не нужен: пакеты уходят в релеи сами, — но без

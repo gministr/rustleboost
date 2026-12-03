@@ -26,6 +26,10 @@ type TunnelOptions struct {
 	// SocksPort — локальный порт, который займёт SOCKS5. Через него
 	// расширение туннеля заводит трафик в WireGuard.
 	SocksPort int
+	// SocksAddr — адрес SOCKS5. Пусто — 127.0.0.1, как в расширении туннеля.
+	// Приём трафика через TPROXY требует 0.0.0.0: перехваченные пакеты
+	// приходят с исходным адресом клиента, и петлевой сокет их не видит.
+	SocksAddr string
 	// ConfigTimeout — сколько ждать конфигурацию от сервера.
 	ConfigTimeout time.Duration
 	// VerboseWireGuard включает подробный лог WireGuard. Годится для разбора
@@ -111,17 +115,9 @@ func StartTunnel(cfg Config, options TunnelOptions) error {
 
 	log.Printf("[ТУННЕЛЬ] Транспорт поднят на порту %d, жду конфигурацию сервера", transportPort)
 
-	waitStarted := time.Now()
-	raw := WireGuardConfig(options.ConfigTimeout)
-	if raw == "" {
-		waited := time.Since(waitStarted).Round(time.Second)
-		if waited < options.ConfigTimeout {
-			// Воркеры завершились раньше срока — значит, до сервера не дошли
-			// вовсе: чаще всего VK отказал в кредах. Причина уже в журнале
-			// движка строкой выше.
-			return fmt.Errorf("vkturn: воркеры завершились за %s, не получив конфигурацию", waited)
-		}
-		return fmt.Errorf("vkturn: сервер не прислал конфигурацию за %s", options.ConfigTimeout)
+	raw, err := waitWireGuardConfig(options.ConfigTimeout)
+	if err != nil {
+		return err
 	}
 
 	log.Printf("[ЗАМЕР] Конфигурация сервера получена через %d мс после старта",
@@ -135,6 +131,7 @@ func StartTunnel(cfg Config, options TunnelOptions) error {
 
 	endpoint := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(transportPort))
 	wg.SetMaxConnections(options.MaxConnections)
+	wg.SetSocksListenAddr(options.SocksAddr)
 	var t *wg.Tunnel
 	if options.Native() {
 		t, err = wg.StartNative(parsed, endpoint, conn.NewDefaultBind(), options.native())

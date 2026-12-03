@@ -1,10 +1,16 @@
 package vkturn
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strings"
 	"time"
+)
+
+var (
+	errConfigUnavailable = errors.New("узел RustleBoost не смог выдать WireGuard-конфигурацию для устройства")
+	errConfigDenied      = errors.New("узел RustleBoost отклонил доступ")
 )
 
 func RequestConfig(conn net.Conn, localPort, deviceID, password string) (string, error) {
@@ -24,21 +30,23 @@ func RequestConfig(conn net.Conn, localPort, deviceID, password string) (string,
 	}
 
 	resp := string(b[:n])
-	if resp == "NOCONF" {
-		return "", nil
+	if resp == "NOCONF" || resp == "" {
+		return "", errConfigUnavailable
 	}
 
 	if strings.HasPrefix(resp, "DENIED:") {
 		reason := strings.TrimPrefix(resp, "DENIED:")
 		switch reason {
 		case "wrong_password":
-			return "", fmt.Errorf("FATAL_AUTH: неверный пароль подключения")
+			return "", fmt.Errorf("%w: неверный пароль подключения", errConfigDenied)
 		case "expired":
-			return "", fmt.Errorf("FATAL_AUTH: срок действия пароля истёк")
+			return "", fmt.Errorf("%w: срок действия пароля истёк", errConfigDenied)
 		case "device_mismatch":
-			return "", fmt.Errorf("FATAL_AUTH: пароль привязан к другому устройству")
+			return "", fmt.Errorf("%w: пароль привязан к другому устройству", errConfigDenied)
+		case "deactivated":
+			return "", fmt.Errorf("%w: пароль деактивирован", errConfigDenied)
 		default:
-			return "", fmt.Errorf("FATAL_AUTH: доступ запрещён (%s)", reason)
+			return "", errConfigDenied
 		}
 	}
 

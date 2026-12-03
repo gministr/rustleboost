@@ -2,6 +2,8 @@ package vkturn
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"math/rand"
 	"net"
@@ -34,6 +36,7 @@ func WorkerGroup(
 	signalCreds chan<- struct{},
 	waitSpawn <-chan struct{},
 	signalSpawn chan<- struct{},
+	failConfig func(error),
 ) {
 
 	if waitCreds != nil {
@@ -56,21 +59,32 @@ func WorkerGroup(
 		time.Sleep(1 * time.Second)
 	}
 
-	hash := tp.Hashes[hashIndex%len(tp.Hashes)]
-	shortHash := hash
-	if len(shortHash) > 8 {
-		shortHash = shortHash[:8]
-	}
-	log.Printf("[ГРУППА #%d] Запрос кредов (хеш: %s...)", groupID, shortHash)
-
 	credStreamID := groupID * 100
-	user, pass, turnURLs, err := GetCreds(ctx, hash, credStreamID)
+	var hash string
 	var creds *Credentials
-	if err == nil {
-		creds = &Credentials{User: user, Pass: pass, TurnURLs: turnURLs, CacheStreamID: credStreamID}
+	if own := tp.OwnedTURN; own != nil {
+		creds = &Credentials{User: own.Username, Pass: own.Password, TurnURLs: []string{own.Address}}
+		log.Printf("[ГРУППА #%d] Использую TURN RustleBoost", groupID)
 	} else {
-		log.Printf("[ГРУППА #%d] Ошибка кредов: %v", groupID, err)
-		return
+		hashes := []string{tp.Hashes[hashIndex%len(tp.Hashes)]}
+		if getConfig {
+			hashes = tp.Hashes
+		}
+		log.Printf("[ГРУППА #%d] Запрос данных TURN", groupID)
+		selected, initial, err := getInitialCredentials(ctx, hashes, credStreamID, GetCreds)
+		if err != nil {
+			log.Printf("[ГРУППА #%d] Ошибка кредов: %v", groupID, err)
+			if getConfig {
+				failConfig(initialCredentialsError(err))
+			}
+			return
+		}
+		creds, hash = initial, hashes[selected]
+		if getConfig && selected > 0 {
+			// Остальные группы прочитают список после сигнала о получении данных TURN.
+			tp.Hashes = hashes[selected:]
+			log.Printf("[ГРУППА #%d] Использую резервную ссылку VK (позиция %d)", groupID, selected+1)
+		}
 	}
 
 	log.Printf("[ГРУППА #%d] Креды OK, TURN: %v, %d воркеров", groupID, creds.TurnURLs, len(workerIDs))
@@ -82,6 +96,9 @@ func WorkerGroup(
 	var lastCredRefresh atomic.Int64
 
 	refreshCreds := func(reason string) bool {
+		if tp.OwnedTURN != nil {
+			return false
+		}
 		refreshMu.Lock()
 		defer refreshMu.Unlock()
 
@@ -165,6 +182,10 @@ func WorkerGroup(
 					if ctx.Err() != nil {
 						return
 					}
+					if errors.Is(sessErr, errConfigDenied) || errors.Is(sessErr, errConfigUnavailable) {
+						failConfig(sessErr)
+						return
+					}
 					errStr := sessErr.Error()
 					errStrLower := strings.ToLower(errStr)
 
@@ -236,6 +257,64 @@ func WorkerGroup(
 	log.Printf("[ГРУППА #%d] Все воркеры группы завершились.", groupID)
 }
 
+func getInitialCredentials(ctx context.Context, hashes []string, streamID int, fetch func(context.Context, string, int) (string, string, []string, error)) (int, *Credentials, error) {
+	guestBackup := false
+	for i, hash := range hashes {
+		if err := ctx.Err(); err != nil {
+			return 0, nil, err
+		}
+		user, pass, addresses, err := fetch(ctx, hash, streamID)
+		if err == nil {
+			return i, &Credentials{User: user, Pass: pass, TurnURLs: addresses, CacheStreamID: streamID}, nil
+		}
+		if callErr, ok := asCallUnavailableError(err); !ok || i == len(hashes)-1 || !tryAnotherVKCall(callErr.Code, &guestBackup) {
+			return 0, nil, err
+		}
+	}
+	return 0, nil, errors.New("не заданы ссылки звонков VK")
+}
+
+func tryAnotherVKCall(code int, guestBackup *bool) bool {
+	if *guestBackup {
+		return false
+	}
+	// Разрешение гостевого входа относится к конкретному звонку. Проверяем
+	// одну другую настроенную ссылку и прекращаем запуск, если она тоже недоступна.
+	if vkCallRequiresLogin(code) {
+		*guestBackup = true
+		return true
+	}
+	// Коды «звонок не найден» и «недействительная ссылка» в VK Calls и legacy API.
+	return code == 951 || code == 954 || code == 9000 || code == 9008
+}
+
+func vkCallRequiresLogin(code int) bool { return code == 960 || code == 9005 }
+
+func vkCallStartupError(code int) error {
+	if vkCallRequiresLogin(code) {
+		return fmt.Errorf("vkturn: VK запросил авторизацию при получении данных TURN (код %d)", code)
+	}
+	return fmt.Errorf("vkturn: звонок VK недоступен (код %d)", code)
+}
+
+func initialCredentialsError(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return errAborted
+	}
+	if callErr, ok := asCallUnavailableError(err); ok {
+		return vkCallStartupError(callErr.Code)
+	}
+	message := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(message, "captcha"), strings.Contains(message, "капч"):
+		return errors.New("vkturn: VK запросил проверку при получении данных TURN")
+	case strings.Contains(message, "rate limit"), strings.Contains(message, "error_code:29"), strings.Contains(message, "error_code: 29"):
+		return errors.New("vkturn: VK ограничил частоту запросов данных TURN")
+	default:
+		return errors.New("vkturn: не удалось получить данные TURN от VK")
+	}
+}
+
 func ParseHashes(raw string) []string {
 	var result []string
 	seen := make(map[string]struct{})
@@ -274,11 +353,12 @@ func normalizeVKJoinHash(input string) string {
 }
 
 type TurnParams struct {
-	Host     string
-	Port     string
-	Hashes   []string
-	WrapKey  []byte
-	ObfsMode string
+	Host      string
+	Port      string
+	Hashes    []string
+	WrapKey   []byte
+	ObfsMode  string
+	OwnedTURN *OwnedTURNConfig
 }
 
 type Credentials struct {

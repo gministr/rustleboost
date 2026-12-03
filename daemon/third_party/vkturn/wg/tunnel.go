@@ -104,7 +104,17 @@ func startWithBind(
 		return nil, fmt.Errorf("wg: подъём интерфейса: %w", err)
 	}
 
-	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", socksPort))
+	listenAddr := socksListenAddr
+	if listenAddr == "" {
+		listenAddr = "127.0.0.1"
+	}
+	target := fmt.Sprintf("%s:%d", listenAddr, socksPort)
+	var listener net.Listener
+	if listenAddr == "127.0.0.1" {
+		listener, err = net.Listen("tcp", target)
+	} else {
+		listener, err = transparentListen(target)
+	}
 	if err != nil {
 		dev.Close()
 		return nil, fmt.Errorf("wg: порт SOCKS5 %d: %w", socksPort, err)
@@ -117,8 +127,24 @@ func startWithBind(
 	}
 	go t.serve()
 
-	log.Printf("[WG] Интерфейс поднят, SOCKS5 на 127.0.0.1:%d, пир через %s", socksPort, endpoint)
+	log.Printf("[WG] Интерфейс поднят, SOCKS5 на %s:%d, пир через %s", listenAddr, socksPort, endpoint)
 	return t, nil
+}
+
+// socksListenAddr задаёт адрес, на котором слушает SOCKS5. Пусто — 127.0.0.1,
+// как в расширении туннеля iOS: там до петли дотягивается только мост.
+//
+// На роутере SOCKS5 принимает трафик TPROXY, и тот приходит с исходным
+// адресом клиента, а не с петлевого. Сокет на 127.0.0.1 таких соединений не
+// видит — пакеты доходят до хоста и отбрасываются, — поэтому прокси-режим
+// роутера слушает 0.0.0.0.
+var socksListenAddr string
+
+// SetSocksListenAddr задаёт адрес SOCKS5 для последующих запусков туннеля.
+// Значение читается в момент net.Listen, поэтому менять его на поднятом
+// туннеле бессмысленно — нужен перезапуск.
+func SetSocksListenAddr(addr string) {
+	socksListenAddr = addr
 }
 
 // Close останавливает SOCKS5 и WireGuard.

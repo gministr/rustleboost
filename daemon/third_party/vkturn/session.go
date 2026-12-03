@@ -3,6 +3,7 @@ package vkturn
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"github.com/cacggghp/vk-turn-proxy/pkg/proxy"
 	"log"
@@ -31,6 +32,80 @@ var handshakeSem = make(chan struct{}, 3)
 type connectedUDPConn struct{ *net.UDPConn }
 
 func (c *connectedUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) { return c.Write(p) }
+
+func isTURNUnreachable(err error) bool {
+	if err == nil {
+		return false
+	}
+	var networkError *net.OpError
+	return errors.As(err, &networkError) || strings.Contains(err.Error(), "all retransmissions failed")
+}
+
+func allocateTURN(ctx context.Context, address, transport string, owned bool, family turn.RequestedAddressFamily, creds *Credentials, sessionID int) (net.PacketConn, *turn.Client, func(), error) {
+	resolved, err := net.ResolveUDPAddr("udp", address)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("резолв TURN: %w", err)
+	}
+	network := transport + "4"
+	if resolved.IP.To4() == nil {
+		network = transport + "6"
+	}
+	dialer := net.Dialer{Timeout: 3 * time.Second}
+	if err := beforeDial(network, resolved.String()); err != nil {
+		return nil, nil, nil, err
+	}
+	conn, err := dialer.DialContext(ctx, network, resolved.String())
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("подключение TURN %s: %w", strings.ToUpper(transport), err)
+	}
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancel()
+
+	var turnConn net.PacketConn
+	if udp, ok := conn.(*net.UDPConn); ok {
+		_ = udp.SetReadBuffer(socketBufSize)
+		_ = udp.SetWriteBuffer(socketBufSize)
+		turnConn = &connectedUDPConn{udp}
+	} else {
+		turnConn = turn.NewSTUNConn(conn)
+	}
+	log.Printf("[СЕССИЯ #%d] TURN %s (%s)", sessionID, strings.ToUpper(transport), address)
+
+	cfg := turn.ClientConfig{
+		STUNServerAddr:         resolved.String(),
+		TURNServerAddr:         resolved.String(),
+		Conn:                   turnConn,
+		Username:               creds.User,
+		Password:               creds.Pass,
+		RequestedAddressFamily: family,
+		LoggerFactory:          &NullLoggerFactory{},
+	}
+	if owned && transport == "udp" {
+		cfg.RTO = 100 * time.Millisecond
+	}
+	client, err := turn.NewClient(&cfg)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, nil, fmt.Errorf("TURN клиент: %w", err)
+	}
+	closeClient := func() {
+		client.Close()
+		_ = conn.Close()
+	}
+	if err := client.Listen(); err != nil {
+		closeClient()
+		return nil, nil, nil, fmt.Errorf("TURN Listen: %w", err)
+	}
+	relay, err := client.Allocate()
+	if err != nil {
+		closeClient()
+		return nil, nil, nil, fmt.Errorf("TURN Allocate: %w", err)
+	}
+	return relay, client, func() {
+		_ = relay.Close()
+		closeClient()
+	}, nil
+}
 
 func RunSession(
 	ctx context.Context,
@@ -68,28 +143,6 @@ func RunSession(
 	}
 	turnAddr := net.JoinHostPort(urlhost, urlport)
 
-	resolved, err := net.ResolveUDPAddr("udp", turnAddr)
-	if err != nil {
-		return false, fmt.Errorf("резолв TURN: %w", err)
-	}
-	network := "udp4"
-	if resolved.IP.To4() == nil {
-		network = "udp6"
-	}
-	if err := beforeDial(network, resolved.String()); err != nil {
-		return false, err
-	}
-	c, err := net.DialUDP("udp", nil, resolved)
-	if err != nil {
-		return false, fmt.Errorf("подключение TURN UDP: %w", err)
-	}
-	defer c.Close()
-	_ = c.SetReadBuffer(socketBufSize)
-	_ = c.SetWriteBuffer(socketBufSize)
-	var turnConn net.PacketConn = &connectedUDPConn{c}
-
-	log.Printf("[СЕССИЯ #%d] TURN UDP (%s)", sessionID, turnAddr)
-
 	var addrFamily turn.RequestedAddressFamily
 	if peer.IP.To4() != nil {
 		addrFamily = turn.RequestedAddressFamilyIPv4
@@ -97,27 +150,14 @@ func RunSession(
 		addrFamily = turn.RequestedAddressFamilyIPv6
 	}
 
-	tc, err := turn.NewClient(&turn.ClientConfig{
-		STUNServerAddr:         turnAddr,
-		TURNServerAddr:         turnAddr,
-		Conn:                   turnConn,
-		Username:               creds.User,
-		Password:               creds.Pass,
-		RequestedAddressFamily: addrFamily,
-		LoggerFactory:          &NullLoggerFactory{},
-	})
-	if err != nil {
-		return false, fmt.Errorf("TURN клиент: %w", err)
+	owned := tp.OwnedTURN != nil
+	relay, tc, closeTURN, err := allocateTURN(ctx, turnAddr, "udp", owned, addrFamily, creds, sessionID)
+	if owned && ctx.Err() == nil && isTURNUnreachable(err) {
+		log.Printf("[СЕССИЯ #%d] TURN UDP не отвечает, пробую TCP", sessionID)
+		relay, tc, closeTURN, err = allocateTURN(ctx, turnAddr, "tcp", true, addrFamily, creds, sessionID)
 	}
-	defer tc.Close()
-
-	if err = tc.Listen(); err != nil {
-		return false, fmt.Errorf("TURN Listen: %w", err)
-	}
-
-	relay, err := tc.Allocate()
 	if err != nil {
-		if isAuthError(err) {
+		if !owned && isAuthError(err) {
 			proxy.MarkRelayRejected(turnAddr)
 			handleAuthError(creds.CacheStreamID)
 		}
@@ -125,11 +165,13 @@ func RunSession(
 		if strings.Contains(errStr, "Quota") || strings.Contains(errStr, "486") {
 			return false, fmt.Errorf("TURN квота: %w", err)
 		}
-		return false, fmt.Errorf("TURN Allocate: %w", err)
+		return false, err
 	}
-	defer relay.Close()
+	defer closeTURN()
 
-	getStreamCache(creds.CacheStreamID).errorCount.Store(0)
+	if tp.OwnedTURN == nil {
+		getStreamCache(creds.CacheStreamID).errorCount.Store(0)
+	}
 
 	log.Printf("[СЕССИЯ #%d] Relay: %s", sessionID, relay.LocalAddr())
 
@@ -278,23 +320,15 @@ func RunSession(
 	if getConfig && configCh != nil {
 		conf, confErr := RequestConfig(dtlsConn, localPort, deviceID, password)
 		if confErr != nil {
-			errStr := confErr.Error()
-			if strings.Contains(errStr, "FATAL_AUTH") {
-				return false, confErr
-			}
-			log.Printf("[ВОРКЕР #%d] Ошибка конфига: %v", sessionID, confErr)
-		} else if conf != "" {
-			select {
-			case configCh <- conf:
-				configDelivered = true
-				log.Printf("[ВОРКЕР #%d] Конфиг получен", sessionID)
-			default:
-				configDelivered = true
-				log.Printf("[ВОРКЕР #%d] Конфиг уже был доставлен другим воркером", sessionID)
-			}
-		} else {
-			log.Printf("[ВОРКЕР #%d] Сервер ещё не выдал WireGuard-конфиг, повторим позже", sessionID)
+			return false, confErr
 		}
+		select {
+		case configCh <- conf:
+			log.Printf("[ВОРКЕР #%d] Конфиг получен", sessionID)
+		default:
+			log.Printf("[ВОРКЕР #%d] Конфиг уже был доставлен другим воркером", sessionID)
+		}
+		configDelivered = true
 	}
 
 	log.Printf("[ВОРКЕР #%d] [READY] Туннель готов к работе ✓", sessionID)

@@ -33,22 +33,24 @@ import (
 // vkTurnConfig — то, что приходит из Swift. Имена полей совпадают с
 // TunnelConfiguration на стороне приложения.
 type vkTurnConfig struct {
-	PeerAddress string    `json:"peerAddress"` // адрес:порт сервера wdtt-server
-	VKHashes    string    `json:"vkHashes"`    // хеши звонков VK через запятую
-	Password    string    `json:"password"`    // пароль подключения, из него выводится WRAP-ключ
-	DeviceID    string    `json:"deviceId"`
-	SocksPort   int       `json:"socksPort"`
-	Workers     int       `json:"workers"`
-	ObfsMode    string    `json:"obfsMode"`    // audio или video
-	Fingerprint string    `json:"fingerprint"` // отпечаток TLS
-	ClientIDs   string    `json:"clientIds"`
-	VKAuthMode  string    `json:"vkAuthMode"`  // vkcalls или legacy
-	CaptchaMode string    `json:"captchaMode"` // auto, wv или rjs
-	TurnHost    string    `json:"turnHost"`    // переопределение relay, обычно пусто
-	TurnPort    string    `json:"turnPort"`
-	DNSServers  string    `json:"dnsServers"` // запасные DNS через запятую
-	Routing     []wg.Rule `json:"routing"`    // сборка правил маршрутизации
-	TimeoutSec  int       `json:"timeoutSec"` // ожидание конфигурации сервера
+	OwnedTURN        *vkturn.OwnedTURNConfig `json:"ownedTurn"`
+	OwnedTURNProfile string                  `json:"ownedTurnProfile"`
+	PeerAddress      string                  `json:"peerAddress"` // адрес:порт сервера wdtt-server
+	VKHashes         string                  `json:"vkHashes"`    // хеши звонков VK через запятую
+	Password         string                  `json:"password"`    // пароль подключения, из него выводится WRAP-ключ
+	DeviceID         string                  `json:"deviceId"`
+	SocksPort        int                     `json:"socksPort"`
+	Workers          int                     `json:"workers"`
+	ObfsMode         string                  `json:"obfsMode"`    // audio или video
+	Fingerprint      string                  `json:"fingerprint"` // отпечаток TLS
+	ClientIDs        string                  `json:"clientIds"`
+	VKAuthMode       string                  `json:"vkAuthMode"`  // vkcalls или legacy
+	CaptchaMode      string                  `json:"captchaMode"` // auto, wv или rjs
+	TurnHost         string                  `json:"turnHost"`    // переопределение relay, обычно пусто
+	TurnPort         string                  `json:"turnPort"`
+	DNSServers       string                  `json:"dnsServers"` // запасные DNS через запятую
+	Routing          []wg.Rule               `json:"routing"`    // сборка правил маршрутизации
+	TimeoutSec       int                     `json:"timeoutSec"` // ожидание конфигурации сервера
 	// Каталог для кредов TURN между запусками процесса. Пусто — только память.
 	CredentialsDir string `json:"credentialsDir"`
 	// Пакетов подряд на один воркер. Ноль — по умолчанию движка.
@@ -111,6 +113,12 @@ func VKTurnStart(configJSON string) error {
 	if err := json.Unmarshal([]byte(configJSON), &config); err != nil {
 		return fmt.Errorf("vkturn: разбор конфигурации: %w", err)
 	}
+	if config.OwnedTURNProfile != "" {
+		data, err := base64.RawURLEncoding.DecodeString(config.OwnedTURNProfile)
+		if err != nil || json.Unmarshal(data, &config.OwnedTURN) != nil || config.OwnedTURN == nil {
+			return fmt.Errorf("vkturn: неверный профиль TURN RustleBoost")
+		}
+	}
 
 	proxy.SetFallbackRelays(splitList(config.Relays))
 
@@ -145,6 +153,7 @@ func VKTurnStart(configJSON string) error {
 		return vkturn.StartSRTPTunnel(vkturn.SRTPConfig{
 			Peer:             config.SRTPPeer,
 			VKHashes:         config.VKHashes,
+			OwnedTURN:        config.OwnedTURN,
 			Conns:            config.SRTPConns,
 			UDP:              config.SRTPUDP,
 			DevicePrivateKey: config.DevicePrivateKey,
@@ -164,6 +173,7 @@ func VKTurnStart(configJSON string) error {
 		vkturn.Config{
 			PeerAddr:    config.PeerAddress,
 			VKHashes:    config.VKHashes,
+			OwnedTURN:   config.OwnedTURN,
 			Password:    config.Password,
 			DeviceID:    config.DeviceID,
 			Workers:     workers,

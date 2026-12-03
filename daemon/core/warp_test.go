@@ -16,7 +16,9 @@ func wdttServer() subscription.Server {
 }
 
 func TestWarpConfigCarriesWdttTransport(t *testing.T) {
-	raw, err := warpConfigJSON(t.TempDir(), wdttServer(), 21080, "device-1", false, nil)
+	server := wdttServer()
+	server.Params["rbturn"] = "profile+test"
+	raw, err := warpConfigJSON(t.TempDir(), server, 21080, "device-1", false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,8 +36,23 @@ func TestWarpConfigCarriesWdttTransport(t *testing.T) {
 	if transport["vkHashes"] != "h1,h2" || transport["deviceId"] != "device-1" {
 		t.Fatalf("транспорт: %v", transport)
 	}
+	if transport["ownedTurnProfile"] != "profile+test" {
+		t.Fatal("профиль TURN потерян при сборке конфигурации WARP")
+	}
 	if transport["captchaMode"] != "rjs" {
 		t.Fatalf("капча: %v", transport["captchaMode"])
+	}
+}
+
+func TestWdttConfigRecoversOwnedTURNFromSavedLink(t *testing.T) {
+	server := wdttServer()
+	server.RawURI = "wdtt://p@151.243.208.197:56000?hashes=h1,h2&rbturn=profile%2Btest"
+	cfg, err := wdttTransportConfig(t.TempDir(), server, "device-1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg["ownedTurnProfile"] != "profile+test" {
+		t.Fatal("профиль TURN потерян при загрузке сохранённой ссылки")
 	}
 }
 

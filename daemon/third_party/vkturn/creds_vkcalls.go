@@ -136,7 +136,7 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 	deviceID := uuid.New().String()
 	name := generateName()
 	profile := vkCallsProfile
-	linkURL := neturl.QueryEscape("https://vk.com/call/join/" + link)
+	linkURL := vkCallJoinParam(link)
 	nameEnc := neturl.QueryEscape(name)
 
 	client, err := tlsclient.NewHttpClient(tlsclient.NewNoopLogger(),

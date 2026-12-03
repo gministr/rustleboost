@@ -34,16 +34,18 @@ import (
 
 // Config holds proxy configuration.
 type Config struct {
-	PeerAddr         string        // vk-turn-proxy server address (host:port)
-	TurnServer       string        // override TURN server host (optional; the older pair — TurnServers wins when set)
-	TurnPort         string        // override TURN port (optional)
-	TurnServers      []string      // override TURN relays, host:port each: replaces VK's addresses for EVERY credential, cached ones included (relayhealth.go)
-	VKLink           string        // VK call invite link or link ID
-	UseDTLS          bool          // true = DTLS obfuscation (default mode)
-	UseUDP           bool          // true = UDP to TURN, false = TCP
-	NumConns         int           // number of concurrent connections (default 1)
-	CredPoolCooldown time.Duration // post-failure cooldown per slot in the cred pool; <=0 → default 2m
-	CaptchaSolver    CaptchaSolver // called when VK requires captcha (may be nil)
+	OwnedTURN          *TURNCreds    // credentials issued for the application's own relay
+	PeerAddr           string        // vk-turn-proxy server address (host:port)
+	TurnServer         string        // override TURN server host (optional; the older pair — TurnServers wins when set)
+	TurnPort           string        // override TURN port (optional)
+	TurnServers        []string      // override TURN relays, host:port each: replaces VK's addresses for EVERY credential, cached ones included (relayhealth.go)
+	VKLink             string        // VK call invite link or link ID
+	UseDTLS            bool          // true = DTLS obfuscation (default mode)
+	UseUDP             bool          // true = UDP to TURN, false = TCP
+	NumConns           int           // number of concurrent connections (default 1)
+	CredPoolCooldown   time.Duration // post-failure cooldown per slot in the cred pool; <=0 → default 2m
+	CaptchaSolver      CaptchaSolver // called when VK requires captcha (may be nil)
+	ReturnCaptchaError bool          // the caller has no UI to complete a captcha during bootstrap
 	// SeededTURN, if non-nil, pre-populates credPool slot 0 with these
 	// credentials so the first conn establishes immediately without
 	// hitting VK's API. Used by the pre-bootstrap captcha flow.
@@ -1012,7 +1014,8 @@ func (p *Proxy) startConnections() error {
 	err := spawnConn0()
 	for attempt := 1; err != nil && attempt < maxBootstrapAttempts; attempt++ {
 		var captchaErr *CaptchaRequiredError
-		if errors.As(err, &captchaErr) {
+		var callErr *CallUnavailableError
+		if errors.As(err, &captchaErr) || errors.As(err, &callErr) {
 			break
 		}
 
@@ -1101,6 +1104,9 @@ func (p *Proxy) startConnections() error {
 		// publish the captcha and wait for the user to solve it.
 		var captchaErr *CaptchaRequiredError
 		if errors.As(err, &captchaErr) {
+			if p.config.ReturnCaptchaError {
+				return captchaErr
+			}
 			log.Printf("proxy: captcha required during startup, waiting for solution")
 			p.captchaImageURL.Store(captchaErr.ImageURL)
 			p.lastCaptchaSID.Store(captchaErr.SID)
@@ -2307,6 +2313,10 @@ func (p *Proxy) wakeChannelFor(err error) <-chan struct{} {
 // 2026-09-07 two conn-driven mints beside the grower's are the normal
 // cold-cache shape, not a race.
 func (p *Proxy) fetchFreshCreds(allowCaptchaBlock bool, slot int) (string, *TURNCreds, error) {
+	if p.config.OwnedTURN != nil {
+		creds := *p.config.OwnedTURN
+		return creds.Address, &creds, nil
+	}
 	var creds *TURNCreds
 
 	if cookieAuthEnabled.Load() {
@@ -5236,13 +5246,20 @@ func (p *Proxy) runSRTPSession(sessCtx context.Context, linkID string, readyCh c
 	// When this session's allocation is given back — by its live Close or by the
 	// abort of its setup — the lease is released behind the relay's second
 	// (seatcool.go).
-	var gave gaveBack
-	gave.watch(connCancel, connIdx, p.config.UseUDP) // a session dead at the relay is ended at once — outofreach.go
-	defer func() { p.releaseLease(currentSlot, currentCreds, &gave) }()
+	gave := new(gaveBack)
+	gave.watch(connCancel, connIdx, p.config.UseUDP)
+	defer func() { p.releaseLease(currentSlot, currentCreds, gave) }()
 
 	// Set up TURN allocation and DTLS-SRTP handshake to the peer.
 	sessStart := time.Now()
-	srtpConn, err := p.setupSRTPSession(connCtx, turnAddr, creds, credSlot, connIdx, &gave)
+	srtpConn, err := p.setupSRTPSession(connCtx, turnAddr, creds, credSlot, connIdx, gave, p.config.UseUDP)
+	if p.config.OwnedTURN != nil && p.config.UseUDP && connCtx.Err() == nil && err != nil &&
+		strings.HasPrefix(err.Error(), "turn allocate: all retransmissions failed") {
+		log.Printf("proxy: [conn %d] TURN UDP unanswered, trying TCP", connIdx)
+		gave = new(gaveBack)
+		gave.watch(connCancel, connIdx, false)
+		srtpConn, err = p.setupSRTPSession(connCtx, turnAddr, creds, credSlot, connIdx, gave, false)
+	}
 	if err != nil {
 		// Mirror runDTLSSession's error attribution so quota / auth
 		// failures land on the correct slot.
@@ -5590,18 +5607,18 @@ func (p *Proxy) runSRTPSession(sessCtx context.Context, linkID string, readyCh c
 }
 
 // setupSRTPSession opens a TURN client (UDP or TCP control transport
-// based on p.config.UseUDP), allocates a relay, creates a permission
+// based on useUDP), allocates a relay, creates a permission
 // for p.peer, and performs the DTLS+SRTP handshake. Returns a net.Conn
 // (srtpSessionConn wrapper) whose Read/Write framing is RTP+SRTP and
 // whose Close tears down the SRTP wrapper, the relay allocation, the
 // TURN client, and the underlying control conn together.
-func (p *Proxy) setupSRTPSession(ctx context.Context, turnAddr string, creds *TURNCreds, credSlot, connIdx int, gave *gaveBack) (net.Conn, error) {
+func (p *Proxy) setupSRTPSession(ctx context.Context, turnAddr string, creds *TURNCreds, credSlot, connIdx int, gave *gaveBack, useUDP bool) (net.Conn, error) {
 	attempt := time.Now() // when this relay attempt began — the relay health's window (relayhealth.go)
 	// Local control conn: UDP socket (UDP-control) or TCP dial wrapped
 	// in turn.NewSTUNConn (TCP-control). Mirrors tools/turn_srtp_test
 	// transport plumbing.
 	var ctlConn net.PacketConn
-	if p.config.UseUDP {
+	if useUDP {
 		// Unconnected: pion writes to the relay itself, so the hook is asked
 		// here, about the relay, before the socket exists.
 		if err := beforeDialUDP(turnAddr); err != nil {
@@ -5614,7 +5631,7 @@ func (p *Proxy) setupSRTPSession(ctx context.Context, turnAddr string, creds *TU
 		ctlConn = uc
 	} else {
 		dialer := net.Dialer{Timeout: 5 * time.Second, Control: dialControl}
-		tcp, err := dialer.Dial("tcp", turnAddr)
+		tcp, err := dialer.DialContext(ctx, "tcp", turnAddr)
 		if err != nil {
 			return nil, p.relayUnanswered(connIdx, credSlot, creds, turnAddr, attempt, fmt.Errorf("dial tcp to relay: %w", err))
 		}
@@ -5629,7 +5646,7 @@ func (p *Proxy) setupSRTPSession(ctx context.Context, turnAddr string, creds *TU
 		ctlConn = turn.NewSTUNConn(tcp)
 	}
 
-	tc, err := turn.NewClient(&turn.ClientConfig{
+	cfg := turn.ClientConfig{
 		TURNServerAddr: turnAddr,
 		Conn:           ctlConn,
 		Username:       creds.Username,
@@ -5642,7 +5659,11 @@ func (p *Proxy) setupSRTPSession(ctx context.Context, turnAddr string, creds *TU
 		// hardcoded IPv4, which 443'd ("Peer Address Family Mismatch") on an
 		// IPv6 peer (e.g. a DNS name resolving to AAAA) — issue #39.
 		RequestedAddressFamily: addrFamilyFor(p.peer),
-	})
+	}
+	if p.config.OwnedTURN != nil && useUDP {
+		cfg.RTO = 100 * time.Millisecond
+	}
+	tc, err := turn.NewClient(&cfg)
 	if err != nil {
 		_ = ctlConn.Close()
 		return nil, fmt.Errorf("turn.NewClient: %w", err)
@@ -5716,7 +5737,7 @@ func (p *Proxy) setupSRTPSession(ctx context.Context, turnAddr string, creds *TU
 	// relay CONFIRMS, before the relay conn is closed — here and in the live
 	// session's Close alike (dealloc.go). Nil over TCP.
 	var release func() deallocVerdict
-	if p.config.UseUDP {
+	if useUDP {
 		release = func() deallocVerdict { return p.releaseAllocation(tc, creds, connIdx) }
 	}
 	abortSetup := func() {

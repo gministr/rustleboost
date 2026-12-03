@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -143,6 +144,16 @@ func wdttTransportConfig(dataDir string, transport subscription.Server, deviceID
 	}
 	if v := p["turnPort"]; v != "" {
 		cfg["turnPort"] = v
+	}
+	profile := p["rbturn"]
+	if profile == "" && transport.RawURI != "" {
+		// Старые версии сохраняли исходную ссылку, но пропускали rbturn.
+		if uri, err := url.Parse(transport.RawURI); err == nil && uri.Scheme == "wdtt" {
+			profile = uri.Query().Get("rbturn")
+		}
+	}
+	if profile != "" {
+		cfg["ownedTurnProfile"] = profile
 	}
 	if v := p["relays"]; v != "" {
 		cfg["relays"] = v

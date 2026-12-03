@@ -80,6 +80,7 @@ func parseWdtt(raw string) (Server, error) {
 		"obfs":     q.Get("obfs"),
 		"turnHost": q.Get("turnHost"),
 		"turnPort": q.Get("turnPort"),
+		"rbturn":   q.Get("rbturn"),
 		// SRTP на том же узле (srtp=порт&srtpkey=ключ&srtptok=токен). Нет —
 		// обычный WDTT.
 		"srtp":     q.Get("srtp"),
