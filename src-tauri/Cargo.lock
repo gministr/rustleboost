@@ -3111,7 +3111,7 @@ dependencies = [
 
 [[package]]
 name = "rustleboost"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "reqwest 0.12.28",
  "serde",

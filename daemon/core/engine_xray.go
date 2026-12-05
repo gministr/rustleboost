@@ -37,6 +37,8 @@ const xrayLogName = "xray-core.log"
 type xraySession struct {
 	cfg      string
 	hysteria bool
+	demo     *subscription.Server
+	opts     config.Options
 	tun      bool
 }
 
@@ -44,7 +46,13 @@ type xraySession struct {
 func (m *Manager) connectXray(selected subscription.Server, opts config.Options, killSwitch bool) (string, error) {
 	engine := "Xray"
 	upstream := 0
-	if config.IsHysteria2(selected) {
+	if selected.Engine == subscription.EngineDemo {
+		if err := m.demo.Start(selected, hysteriaSocksPort, opts.SystemDNS); err != nil {
+			return "", err
+		}
+		upstream = hysteriaSocksPort
+		engine = "ДЕМО протокол"
+	} else if config.IsHysteria2(selected) {
 		if err := m.startHysteria(selected, opts); err != nil {
 			return "", err
 		}
@@ -63,18 +71,23 @@ func (m *Manager) connectXray(selected subscription.Server, opts config.Options,
 		UpstreamSocksPort: upstream,
 	})
 	if err != nil {
+		m.demo.Stop()
 		m.stopHysteria()
 		return "", fmt.Errorf("настройки сервера: %w", err)
 	}
 
 	started := time.Now()
 	if err := rustlecore.XrayStart(string(cfgJSON)); err != nil {
+		m.demo.Stop()
 		m.stopHysteria()
 		return "", fmt.Errorf("ядро Xray: %s", humanizeXrayError(err))
 	}
 	log.Printf("[xray] ядро запущено за %d мс", time.Since(started).Milliseconds())
 
-	session := &xraySession{cfg: string(cfgJSON), hysteria: upstream > 0, tun: opts.TUNMode}
+	session := &xraySession{cfg: string(cfgJSON), hysteria: config.IsHysteria2(selected), tun: opts.TUNMode, opts: opts}
+	if selected.Engine == subscription.EngineDemo {
+		session.demo = &selected
+	}
 	if opts.TUNMode {
 		if err := enableKillSwitchFirewall(killSwitch, xrayTunDNS()); err != nil {
 			// Туннель работает и без блокировки — пишем, но не роняем
@@ -99,6 +112,12 @@ func (m *Manager) restartXray() error {
 	if session == nil {
 		return fmt.Errorf("нет активного подключения")
 	}
+	if session.demo != nil {
+		m.demo.Stop()
+		if err := m.demo.Start(*session.demo, hysteriaSocksPort, session.opts.SystemDNS); err != nil {
+			return err
+		}
+	}
 	rustlecore.XrayStop()
 	if err := rustlecore.XrayStart(session.cfg); err != nil {
 		return fmt.Errorf("ядро Xray: %s", humanizeXrayError(err))
@@ -116,6 +135,7 @@ func (m *Manager) stopXray(keepKillSwitch bool) {
 
 	rustlecore.XrayStop()
 	m.stopHysteria()
+	m.demo.Stop()
 	if session != nil && !session.tun {
 		ClearSystemProxy()
 	}
@@ -132,7 +152,7 @@ func (m *Manager) xrayAlive() bool {
 	if session == nil || !rustlecore.XrayIsRunning() {
 		return false
 	}
-	return !session.hysteria || rustlecore.IsRunning()
+	return (!session.hysteria || rustlecore.IsRunning()) && (session.demo == nil || m.demo.IsRunning())
 }
 
 // xrayLogTail — последние строки журнала ядра.

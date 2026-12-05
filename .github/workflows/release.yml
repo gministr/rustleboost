@@ -46,7 +46,9 @@ jobs:
       # Xray-core той же версии с правками (scripts/fetch-xray.sh).
       - name: Prepare Xray sources
         shell: bash
-        run: scripts/fetch-xray.sh
+        run: |
+          scripts/fetch-xray.sh
+          scripts/fetch-olcrtc.sh
 
       - name: Test daemon
         working-directory: daemon
@@ -67,7 +69,7 @@ jobs:
         env:
           GOOS: windows
           GOARCH: amd64
-        run: go build -ldflags "-s -w -H windowsgui" -o ../src-tauri/binaries/daemon-x86_64-pc-windows-msvc.exe .
+        run: go build -tags olcrtc_lean -ldflags "-s -w -H windowsgui" -o ../src-tauri/binaries/daemon-x86_64-pc-windows-msvc.exe .
 
       - name: Verify Wintun
         shell: bash
@@ -92,7 +94,7 @@ jobs:
         with:
           tagName: ${{ github.event.inputs.tag || github.ref_name }}
           releaseName: RustleBoost ${{ github.event.inputs.tag || github.ref_name }}
-          releaseBody: "Обновление протокола"
+          releaseBody: "Серверы RustleBoost снова доступны в режиме БС. Добавлен ДЕМО протокол и шесть локаций из каталога сервиса."
           releaseDraft: false
           # Тег с дефисом (v1.6.0-beta.1) — предварительный выпуск: его ставят
           # вручную по ссылке, а встроенное обновление его не видит

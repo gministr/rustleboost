@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -52,6 +53,7 @@ type Manager struct {
 	store         *storage.Store
 	warp          WarpRunner
 	wdtt          WdttRunner
+	demo          DemoRunner
 	device        *DeviceClient
 	deviceSession string
 	// catalog — серверы WDTT из каталога RustleBoost: транспорт для WARP.
@@ -112,6 +114,12 @@ func (m *Manager) loadCache() {
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return
 	}
+	payload.Servers = slices.DeleteFunc(payload.Servers, func(server subscription.Server) bool {
+		return server.Engine == subscription.EngineWdtt
+	})
+	payload.Catalog = slices.DeleteFunc(payload.Catalog, func(server subscription.Server) bool {
+		return server.Engine != subscription.EngineDemo
+	})
 
 	m.mu.Lock()
 	m.servers = payload.Servers
@@ -829,6 +837,9 @@ func (m *Manager) transportServer() *subscription.Server {
 	var first *subscription.Server
 	for i := range m.catalog {
 		s := m.catalog[i]
+		if s.Engine != subscription.EngineWdtt {
+			continue
+		}
 		if s.Address == preferredTransportHost {
 			return &s
 		}
@@ -854,7 +865,7 @@ func (m *Manager) stopChains() error {
 // measurable — можно ли замерить задержку: WDTT и WARP устроены так, что
 // адрес в списке не отвечает на проверку, поэтому их не меряем.
 func measurable(s subscription.Server) bool {
-	return s.Engine != subscription.EngineWarp && s.Engine != subscription.EngineWdtt
+	return s.Engine != subscription.EngineWarp && s.Engine != subscription.EngineWdtt && s.Engine != subscription.EngineDemo
 }
 
 // runDeviceLoop регистрирует устройство и шлёт сердцебиение раз в минуту.

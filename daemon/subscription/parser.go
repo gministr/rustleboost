@@ -315,7 +315,7 @@ func splitLines(s string) []string {
 func looksLikeProxyURI(s string) bool {
 	for _, prefix := range []string{
 		"vless://", "vmess://", "trojan://", "ss://",
-		"hysteria2://", "hy2://", "tuic://", "naive+", "wdtt://", "vkturn://",
+		"hysteria2://", "hy2://", "tuic://", "naive+", "wdtt://", "vkturn://", "olcrtc://",
 	} {
 		if strings.HasPrefix(s, prefix) {
 			return true
@@ -357,6 +357,8 @@ func parseURI(raw string) (Server, error) {
 		return parseNaive(raw)
 	case strings.HasPrefix(raw, "wdtt://"), strings.HasPrefix(raw, "vkturn://"):
 		return parseWdtt(raw)
+	case strings.HasPrefix(raw, "olcrtc://"):
+		return parseDemo(raw)
 	default:
 		return Server{}, fmt.Errorf("unsupported protocol")
 	}

@@ -1,0 +1,16 @@
+--- a/internal/engine/mtslink/mtslink.go
++++ b/internal/engine/mtslink/mtslink.go
+@@ -59,9 +59,10 @@
+ const (
+ 	connectWait   = 30 * time.Second
+ 	maxReconnects = 10
+-	// receiveSlots is how many video m-lines the offer receives on: the web
+-	// client's nine, each of which the SFU fills with one publisher.
+-	receiveSlots = 9
++	// ai-generated: shared rooms carry several exits and client publishers.
++	// Offer 24 receive slots so those publishers remain reachable. The SFU
++	// rejects offers exceeding 30 switchers, including the audio player.
++	receiveSlots = 24
+ 	// leaveWait bounds the call that takes a conference back.
+ 	leaveWait = 5 * time.Second
+ 

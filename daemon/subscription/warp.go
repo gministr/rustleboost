@@ -126,6 +126,7 @@ func FetchCatalog(ctx context.Context, subURL string, hwid HWIDHeaders) ([]Serve
 	}
 	applyHeaders(req, hwid)
 	req.Header.Set("X-App-Key", CatalogAppKey)
+	req.Header.Set("X-RustleBoost-Transport", "mtslink")
 
 	resp, err := newHTTPClient().Do(req)
 	if err != nil {
@@ -145,7 +146,7 @@ func FetchCatalog(ctx context.Context, subURL string, hwid HWIDHeaders) ([]Serve
 	}
 	var wdtt []Server
 	for _, s := range servers {
-		if s.Engine == EngineWdtt {
+		if s.Engine == EngineDemo {
 			s.Group = GroupRustleBoost
 			wdtt = append(wdtt, s)
 		}

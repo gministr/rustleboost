@@ -11,3 +11,4 @@ daemon/daemon.exe
 daemon/third_party/xray-core/
 .DS_Store
 build/
+/daemon/third_party/olcrtc/
