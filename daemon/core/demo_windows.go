@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/bits"
 	"net"
+	"unsafe"
 
 	"github.com/openlibrecommunity/olcrtc/mobile"
 	"github.com/vpnclient/daemon/config"
@@ -20,14 +21,14 @@ const demoUnicastInterfaceOption = 31
 
 func (index demoInterface) Protect(fd int) bool {
 	socket := windows.Handle(fd)
-	address, err := windows.Getsockname(socket)
+	family, err := demoSocketFamily(socket)
 	if err != nil {
 		return false
 	}
-	switch address.(type) {
-	case *windows.SockaddrInet4:
+	switch family {
+	case windows.AF_INET:
 		return windows.SetsockoptInt(socket, windows.IPPROTO_IP, demoUnicastInterfaceOption, int(bits.ReverseBytes32(uint32(index)))) == nil
-	case *windows.SockaddrInet6:
+	case windows.AF_INET6:
 		return windows.SetsockoptInt(socket, windows.IPPROTO_IPV6, demoUnicastInterfaceOption, int(index)) == nil
 	default:
 		return false
@@ -48,4 +49,16 @@ func demoSocketProtector() (mobile.SocketProtector, error) {
 		return nil, fmt.Errorf("Не удалось определить физический интерфейс")
 	}
 	return demoInterface(iface.InterfaceIndex), nil
+}
+
+// Winsock getsockname requires a bound socket; Go Control callbacks run before
+// bind/connect. SO_PROTOCOL_INFOW also works on freshly created sockets.
+func demoSocketFamily(socket windows.Handle) (int32, error) {
+	const soProtocolInfoW = 0x2005
+	var info windows.WSAProtocolInfo
+	size := int32(unsafe.Sizeof(info))
+	if err := windows.Getsockopt(socket, windows.SOL_SOCKET, soProtocolInfoW, (*byte)(unsafe.Pointer(&info)), &size); err != nil {
+		return 0, err
+	}
+	return info.AddressFamily, nil
 }

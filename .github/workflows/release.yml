@@ -94,7 +94,7 @@ jobs:
         with:
           tagName: ${{ github.event.inputs.tag || github.ref_name }}
           releaseName: RustleBoost ${{ github.event.inputs.tag || github.ref_name }}
-          releaseBody: "Серверы RustleBoost снова доступны в режиме БС. Добавлен ДЕМО протокол и шесть локаций из каталога сервиса."
+          releaseBody: "Хотфикс подключения ДЕМО протокола в Windows: повтор после таймаута, резервный режим соединения и очистка незавершённого запуска."
           releaseDraft: false
           # Тег с дефисом (v1.6.0-beta.1) — предварительный выпуск: его ставят
           # вручную по ссылке, а встроенное обновление его не видит
